@@ -1,0 +1,1314 @@
+---
+title: "Final Project"
+author: "Hongxin Li"
+date: "2026-12-06"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(readxl)
+library(writexl)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(wordcloud2)
+library(scales)
+library(patchwork)
+library(quanteda)
+library(quanteda.textmodels)
+library(caret)
+library(knitr)
+library(kableExtra)
+library(e1071)
+library(glmnet)
+library(sentimentr)
+library(tidytext)
+library(RedditExtractoR)
+library(lubridate)
+```
+
+```{r keywords, eval=FALSE}
+keywords_vec <- c(
+  "remote is better", "wfh is better",
+  "love working from home", "love remote work",
+  "prefer remote work", "remote forever",
+  "never going back to office",
+  "remote workers are lazy",
+  "remote doesn't work", "wfh doesn't work",
+  "productivity is higher in office",
+  "forced to return to office", "forced back to office",
+  "mandated RTO", "RTO mandate",
+  "company forcing office", "boss forcing office",
+  "return to office policy", "back to office policy",
+  "hybrid work is better", "hybrid model works",
+  "depends on remote work", "it depends remote vs office",
+  "both remote and office", "mix of remote and office"
+)
+```
+
+```{r web scraping, eval=FALSE}
+safe_get <- function(sub, key) {
+  tryCatch({
+    out <- find_thread_urls(
+      subreddit = sub,
+      keywords = key,
+      sort_by = "new",
+      period = "hour"
+    )
+    if (is.data.frame(out)) out else NULL
+  }, error = function(e) {
+    NULL
+  })
+}
+
+posts_list <- list()
+
+for (k in keywords_vec) {
+  
+  temp <- list(
+    safe_get("jobs", k),
+    safe_get("antiwork", k),
+    safe_get("AskReddit", k),
+    safe_get("careerguidance", k),
+    safe_get("csCareerQuestions", k),
+    safe_get("business", k),
+    safe_get("technology", k)
+  )
+  
+  temp <- temp[sapply(temp, is.data.frame)]
+  
+  if (length(temp) > 0) {
+    posts_list[[k]] <- bind_rows(temp)
+  }
+}
+
+valid_posts <- posts_list[sapply(posts_list, is.data.frame)]
+
+posts <- bind_rows(valid_posts)
+
+posts <- distinct(posts, url, .keep_all = TRUE)
+
+nrow(posts)
+table(posts$subreddit)
+
+write.csv(posts, "/Users/lihongxin/Documents/SurvMeth 727/Final report/reddit_posts.csv", row.names = FALSE)
+```
+
+```{r}
+posts <- read_excel("/Users/lihongxin/Documents/SurvMeth 727/fianl report/posts.xlsx")
+
+posts <- posts %>%
+  filter(!is.na(title) & !is.na(text)) %>%
+  mutate(
+    content_clean = paste(title, text, sep = " "),
+    content_clean = content_clean %>%
+      str_replace_all("\\[deleted\\]|\\[removed\\]", " ") %>%
+      str_replace_all("\\[([^\\]]+)\\]\\(https?://[^)]+\\)", "\\1") %>%
+      str_replace_all("https?://\\S+|www\\.\\S+", " ") %>%
+      str_replace_all("&amp;|&lt;|&gt;|&quot;|&#39;|&nbsp;", " ") %>%
+      str_replace_all("[\\r\\n\\t]+", " ") %>%
+      str_replace_all("\\*", " ") %>%
+      str_replace_all("&", " ") %>%
+      str_replace_all("\\[|\\]", " ") %>%
+      str_replace_all("\\(|\\)", " ") %>%
+      str_replace_all("\\+", " ") %>%
+      str_replace_all("-", " ") %>%
+      str_replace_all("=", " ") %>%
+      str_replace_all("#", " ") %>%
+      str_replace_all("@", " ") %>%
+      str_replace_all("\\|", " ") %>%
+      str_replace_all("\\.{2,}", " ") %>%
+      str_replace_all("…", " ") %>%
+      str_squish()
+  ) %>%
+  filter(content_clean != "")
+
+write_xlsx(posts,"/Users/lihongxin/Documents/SurvMeth 727/fianl report/posts.xlsx")
+```
+
+```{r}
+# Retain posts relevant to remote work
+posts_relevant <- posts %>%
+  mutate(stance = str_to_lower(str_squish(stance))) %>%
+  filter(stance %in% c("favor", "oppose", "neutral"))
+
+# Check sample size and stance distribution
+nrow(posts_relevant)
+table(posts_relevant$stance)
+
+# Calculate the number of words in each post
+posts_relevant <- posts_relevant %>%
+  mutate(word_count = str_count(content_clean, "\\S+"))
+
+# Visualize the distribution of post length
+ggplot(posts_relevant, aes(x = word_count)) +
+  geom_histogram(bins = 40, fill = "steelblue", color = "white") +
+  labs(
+    title = "Distribution of Post Length",
+    x = "Number of Words",
+    y = "Number of Posts"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+# Calculate descriptive statistics for post length
+summary(posts_relevant$word_count)
+sd(posts_relevant$word_count, na.rm = TRUE)
+```
+
+```{r}
+# Calculate word frequencies among relevant posts
+words <- posts_relevant %>%
+  unnest_tokens(word, content_clean) %>%
+  anti_join(
+    stop_words %>%
+      filter(!word %in% c("not", "no", "never", "nor")),
+    by = "word"
+  ) %>%
+  filter(!str_detect(word, "^\\d+$")) %>%
+  count(word, sort = TRUE)
+
+# Visualize the 20 most frequent words
+words %>%
+  slice_max(n, n = 20, with_ties = FALSE) %>%
+  ggplot(aes(x = reorder(word, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 20 Most Frequent Words",
+    x = NULL,
+    y = "Frequency"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+```{r}
+# Select the 80 most frequent words for the word cloud
+words_plot <- words %>%
+  filter(!word %in% c("ve", "don", "ll", "re", "m", "s", "t", "d")) %>%
+  slice_max(n, n = 80, with_ties = FALSE) %>%
+  arrange(desc(n))
+
+# Generate an interactive word cloud
+wordcloud2(
+  data = words_plot %>% select(word, n),
+  size = 0.8,
+  fontFamily = "Arial",
+  fontWeight = "bold",
+  color = colorRampPalette(
+    c("#123B5D", "#477B9E", "#9BB7CC")
+  )(nrow(words_plot)),
+  backgroundColor = "white",
+  minRotation = 0,
+  maxRotation = 0,
+  rotateRatio = 0,
+  shape = "circle",
+  shuffle = FALSE,
+  gridSize = 6,
+  widgetsize = c(900, 650)
+)
+```
+
+```{r}
+# Define stop words while retaining negation words
+custom_stop_words <- setdiff(stop_words$word,
+  c("not", "no", "never", "nor"))
+
+# Define contraction fragments to be removed
+extra_stop_words <- c("ve", "don", "ll", "re", "m", "s", "t", "d")
+
+# Calculate bigram frequencies among relevant posts
+bigrams <- posts_relevant %>%
+  unnest_tokens(bigram, content_clean, token = "ngrams", n = 2) %>%
+  separate(bigram, into = c("word1", "word2"), sep = " ") %>%
+  filter(
+    !is.na(word1),
+    !is.na(word2),
+    !word1 %in% custom_stop_words,
+    !word2 %in% custom_stop_words,
+    !word1 %in% extra_stop_words,
+    !word2 %in% extra_stop_words,
+    !str_detect(word1, "^\\d+$"),
+    !str_detect(word2, "^\\d+$")
+  ) %>%
+  unite(bigram, word1, word2, sep = " ") %>%
+  count(bigram, sort = TRUE)
+
+# Visualize the 20 most frequent bigrams
+bigrams %>%
+  slice_max(n, n = 20, with_ties = FALSE) %>%
+  ggplot(aes(x = reorder(bigram, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 20 Most Frequent Bigrams",
+    x = NULL,
+    y = "Frequency"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+```{r}
+# distribution of stance
+posts <- read_excel("/Users/lihongxin/Documents/SurvMeth 727/fianl report/posts.xlsx")
+
+posts <- posts %>%
+  mutate(
+    stance = str_to_lower(str_squish(stance)),
+    stance = str_to_title(stance)
+  )
+
+stance_colors <- c(
+  "Favor" = "#4C956C",
+  "Oppose" = "#C75D5D",
+  "Neutral" = "#5B8DB8",
+  "Irrelevant" = "#B0B0B0"
+)
+
+stance_all <- posts %>%
+  filter(stance %in% c(
+    "Favor", "Oppose", "Neutral", "Irrelevant")) %>%
+  count(stance) %>%
+  mutate(
+    proportion = n / sum(n),
+    stance = factor(stance,
+      levels = c("Favor", "Oppose", "Neutral", "Irrelevant"))
+  )
+
+p1 <- ggplot(
+  stance_all,
+  aes(x = stance, y = n, fill = stance)) +
+  geom_col(width = 0.6) +
+  geom_text(
+    aes(label = paste0(n, " (", percent(proportion, accuracy = 0.1), ")")),
+    vjust = -0.6,
+    size = 4.5) +
+  scale_fill_manual(values = stance_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(
+    title = "Distribution of Stance Labels",
+    subtitle = "Including irrelevant posts",
+    x = NULL,
+    y = "Number of Posts"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "grey45"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+p1
+
+
+stance_relevant <- posts %>%
+  filter(stance %in% c("Favor", "Oppose", "Neutral")) %>%
+  count(stance) %>%
+  mutate(
+    proportion = n / sum(n),
+    stance = factor(stance,
+      levels = c("Favor", "Oppose", "Neutral"))
+  )
+
+p2 <- ggplot(
+  stance_relevant,
+  aes(x = stance, y = n, fill = stance)) +
+  geom_col(width = 0.6) +
+  geom_text(
+    aes(label = paste0(n, " (", percent(proportion, accuracy = 0.1), ")")),
+    vjust = -0.6,
+    size = 4.5
+  ) +
+  scale_fill_manual(values = stance_colors) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Distribution of Stance Labels",
+    subtitle = "Excluding irrelevant posts",
+    x = NULL,
+    y = "Number of Posts"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "grey45"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+p2
+
+p1 + p2 + plot_layout(ncol = 2) + plot_annotation(tag_levels = "A")
+```
+
+```{r}
+# Load data and define the analytical sample
+posts <- read_excel("/Users/lihongxin/Documents/SurvMeth 727/fianl report/posts.xlsx")
+
+posts_ml <- posts %>%
+  mutate(stance = str_to_lower(str_squish(stance))) %>%
+  filter(
+    stance %in% c("favor", "oppose", "neutral"),
+    !is.na(content_clean),
+    str_squish(content_clean) != ""
+  ) %>%
+  mutate(
+    stance = factor(stance,
+      levels = c("favor", "oppose", "neutral"))
+  )
+
+table(posts_ml$stance)
+
+# Split data into training and test sets
+set.seed(123)
+
+train_index <- createDataPartition(posts_ml$stance, p = 0.8,list = FALSE)
+
+train_data <- posts_ml[train_index, ]
+test_data <- posts_ml[-train_index, ]
+
+table(train_data$stance)
+table(test_data$stance)
+
+prop.table(table(train_data$stance))
+prop.table(table(test_data$stance))
+
+# Text tokenization and feature extraction
+custom_stopwords <- setdiff(
+  stopwords("en"),
+  c("not", "no", "never", "nor", "don't", "doesn't", "didn't",
+    "can't", "cannot", "won't", "isn't", "aren't", "shouldn't"))
+
+create_tokens <- function(text) {
+
+  toks <- tokens(
+    text,
+    remove_punct = TRUE,
+    remove_numbers = TRUE,
+    remove_symbols = TRUE,
+    remove_url = TRUE
+  ) %>%
+    tokens_tolower()
+
+  toks <- tokens_remove(toks, pattern = custom_stopwords, padding = TRUE)
+
+  toks <- tokens_ngrams(toks,n = 1:2)
+
+  return(toks)
+}
+
+train_tokens <- create_tokens(train_data$content_clean)
+test_tokens <- create_tokens(test_data$content_clean)
+
+# 构建 Document-Feature Matrix
+dfm_train <- dfm(train_tokens)
+dfm_test <- dfm(test_tokens)
+dim(dfm_train)
+
+dfm_train <- dfm_trim(dfm_train, min_docfreq = 3, docfreq_type = "count")
+dfm_test <- dfm_match(dfm_test, features = featnames(dfm_train))
+
+dim(dfm_train)
+dim(dfm_test)
+
+topfeatures(dfm_train, 20)
+nfeat(dfm_train)
+```
+
+```{r}
+### Multinomial Naive Bayes
+
+### Model Training 
+# Train a multinomial Naive Bayes model with Laplace smoothing
+nb_model <- textmodel_nb(
+  x = dfm_train,
+  y = train_data$stance,
+  smooth = 1,
+  prior = "docfreq",
+  distribution = "multinomial"
+)
+
+summary(nb_model)
+
+### Model Prediction
+# Predict stance labels for the test set
+nb_pred <- predict(nb_model, newdata = dfm_test)
+nb_pred <- factor(nb_pred, levels = levels(train_data$stance))
+
+# Compare actual and predicted labels
+nb_results <- data.frame(Actual = test_data$stance, Predicted = nb_pred)
+
+head(nb_results, 10)
+
+### Model Evaluation
+# Construct the confusion matrix
+nb_cm <- confusionMatrix(data = nb_pred,
+  reference = test_data$stance, mode = "everything")
+
+# Extract class-specific performance metrics
+nb_metrics <- data.frame(
+  Stance = tools::toTitleCase(levels(test_data$stance)),
+  Precision = nb_cm$byClass[, "Precision"],
+  Recall = nb_cm$byClass[, "Recall"],
+  F1_score = nb_cm$byClass[, "F1"],
+  Support = as.numeric(colSums(nb_cm$table)),
+  row.names = NULL
+)
+
+# Replace undefined classification metrics with zero
+nb_metrics[is.na(nb_metrics)] <- 0
+
+# Calculate overall performance metrics
+nb_accuracy <- as.numeric(nb_cm$overall["Accuracy"])
+nb_macro_precision <- mean(nb_metrics$Precision)
+nb_macro_recall <- mean(nb_metrics$Recall)
+nb_macro_f1 <- mean(nb_metrics$F1_score)
+
+nb_weighted_f1 <- weighted.mean(nb_metrics$F1_score, nb_metrics$Support)
+
+### Classification Report
+# Overall accuracy
+accuracy_row <- data.frame(
+  Stance = "Accuracy",
+  Precision = NA_real_,
+  Recall = NA_real_,
+  F1_score = nb_accuracy,
+  Support = sum(nb_metrics$Support)
+)
+
+# Macro-averaged metrics
+macro_row <- data.frame(
+  Stance = "Macro avg",
+  Precision = nb_macro_precision,
+  Recall = nb_macro_recall,
+  F1_score = nb_macro_f1,
+  Support = sum(nb_metrics$Support)
+)
+
+# Weighted-average metrics
+weighted_row <- data.frame(
+  Stance = "Weighted avg",
+  Precision = weighted.mean(nb_metrics$Precision, nb_metrics$Support),
+  Recall = weighted.mean(nb_metrics$Recall, nb_metrics$Support),
+  F1_score = nb_weighted_f1,
+  Support = sum(nb_metrics$Support)
+)
+
+# Combine class-specific and overall metrics
+nb_report <- bind_rows(nb_metrics, accuracy_row, macro_row, weighted_row)
+
+# Display the classification report
+options(knitr.kable.NA = "")
+
+nb_report %>%
+  kable(digits = 3, col.names = c("Stance", "Precision", "Recall", "F1-score", "Support"),
+    align = c("l", "c", "c", "c", "c"),
+    caption = "Classification Performance of Multinomial Naive Bayes",
+    booktabs = TRUE) %>%
+  kable_styling(full_width = FALSE,position = "center") %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(4:6, background = "#F2F4F6")
+
+### confusion matrix
+# Convert the confusion matrix into a data frame
+cm_df <- as.data.frame(nb_cm$table)
+
+# Visualize classification results
+ggplot(cm_df,
+  aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 1.2) +
+  geom_text(aes(label = Freq, color = Freq > max(Freq) * 0.5),
+    size = 6, fontface = "bold") +
+  scale_color_manual(values = c("FALSE" = "black", "TRUE" = "white"), guide = "none") +
+  scale_fill_gradient(low = "#EDF4FA", high = "#123B5D") +
+  coord_equal() +
+  labs(
+    title = "Confusion Matrix",
+    subtitle = "Multinomial Naive Bayes",
+    x = "Actual Stance",
+    y = "Predicted Stance",
+    fill = "Count"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(color = "grey45", hjust = 0.5),
+    plot.title.position = "panel"
+  )
+```
+
+```{r}
+### Linear Support Vector Machine
+
+### Hyperparameter Tuning
+# Define candidate values for the cost parameter
+cost_values <- c(0.001, 0.01, 0.1, 1, 10, 100)
+
+# Create stratified cross-validation folds
+set.seed(123)
+cv_folds <- createFolds(train_data$stance, k = 5, returnTrain = FALSE)
+
+# Define a function to calculate macro F1-score
+macro_f1 <- function(pred, actual) {
+
+  cm <- confusionMatrix(
+    data = factor(pred, levels = levels(actual)),
+    reference = actual,
+    mode = "everything"
+  )
+
+  f1 <- cm$byClass[, "F1"]
+  f1[is.na(f1)] <- 0
+
+  mean(f1)
+}
+
+# Evaluate candidate cost values
+svm_cv_results <- data.frame(
+  Cost = cost_values,
+  Macro_F1 = NA_real_
+)
+
+for (i in seq_along(cost_values)) {
+
+  fold_scores <- sapply(cv_folds, function(val_index) {
+
+    # Construct fold-specific feature matrices
+    fold_train <- dfm(train_tokens[-val_index])
+    fold_valid <- dfm(train_tokens[val_index])
+
+    # Select features using only the training fold
+    fold_train <- dfm_trim(fold_train, min_docfreq = 3, docfreq_type = "count")
+    fold_valid <- dfm_match(fold_valid, features = featnames(fold_train))
+
+    # Train the SVM model
+    fold_model <- svm(
+      x = as.matrix(fold_train),
+      y = train_data$stance[-val_index],
+      kernel = "linear",
+      cost = cost_values[i],
+      scale = FALSE
+    )
+
+    # Predict validation labels
+    fold_pred <- predict(fold_model, newdata = as.matrix(fold_valid))
+    macro_f1(fold_pred, train_data$stance[val_index])
+  })
+
+  svm_cv_results$Macro_F1[i] <- mean(fold_scores)
+}
+
+# Select the optimal cost parameter
+best_cost <- svm_cv_results$Cost[which.max(svm_cv_results$Macro_F1)]
+svm_cv_results
+best_cost
+
+### Hyperparameter Tuning Visualization
+ggplot(svm_cv_results, aes(x = Cost, y = Macro_F1)) +
+  geom_line(color = "#24557A", linewidth = 1) +
+  geom_point(color = "#24557A", size = 3) +
+  geom_point(
+    data = filter(svm_cv_results, Cost == best_cost),
+    color = "#C75D5D", size = 4) +
+  scale_x_log10(breaks = cost_values) +
+  labs(
+    title = "Hyperparameter Tuning for Linear SVM",
+    subtitle = "Stratified five-fold cross-validation",
+    x = "Cost (C)",
+    y = "Mean Macro F1-score"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust=0.5),
+    plot.subtitle = element_text(color = "grey45", hjust=0.5),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "panel"
+  )
+
+### Final Model Training
+svm_model <- svm(
+  x = as.matrix(dfm_train),
+  y = train_data$stance,
+  kernel = "linear",
+  cost = best_cost,
+  scale = FALSE
+)
+
+summary(svm_model)
+
+### Model Prediction
+# Predict stance labels for the test set
+svm_pred <- predict(svm_model, newdata = as.matrix(dfm_test))
+svm_pred <- factor(svm_pred, levels = levels(train_data$stance))
+
+# Compare actual and predicted labels
+svm_results <- data.frame(Actual = test_data$stance, 
+                          Predicted = svm_pred)
+
+head(svm_results, 10)
+
+### Model Evaluation
+# Construct the confusion matrix
+svm_cm <- confusionMatrix(
+  data = svm_pred,
+  reference = test_data$stance,
+  mode = "everything"
+)
+
+# Extract class-specific performance metrics
+svm_metrics <- data.frame(
+  Stance = tools::toTitleCase(levels(test_data$stance)),
+  Precision = svm_cm$byClass[, "Precision"],
+  Recall = svm_cm$byClass[, "Recall"],
+  F1_score = svm_cm$byClass[, "F1"],
+  Support = as.numeric(colSums(svm_cm$table)),
+  row.names = NULL
+)
+
+# Replace undefined metrics with zero
+svm_metrics[is.na(svm_metrics)] <- 0
+
+# Calculate overall performance metrics
+svm_accuracy <- as.numeric(svm_cm$overall["Accuracy"])
+svm_macro_precision <- mean(svm_metrics$Precision)
+svm_macro_recall <- mean(svm_metrics$Recall)
+svm_macro_f1 <- mean(svm_metrics$F1_score)
+
+svm_weighted_f1 <- weighted.mean(svm_metrics$F1_score, svm_metrics$Support)
+
+### Classification Report
+# Overall accuracy
+accuracy_row <- data.frame(
+  Stance = "Accuracy",
+  Precision = NA_real_,
+  Recall = NA_real_,
+  F1_score = svm_accuracy,
+  Support = sum(svm_metrics$Support)
+)
+
+# Macro-averaged metrics
+macro_row <- data.frame(
+  Stance = "Macro avg",
+  Precision = svm_macro_precision,
+  Recall = svm_macro_recall,
+  F1_score = svm_macro_f1,
+  Support = sum(svm_metrics$Support)
+)
+
+# Weighted-average metrics
+weighted_row <- data.frame(
+  Stance = "Weighted avg",
+  Precision = weighted.mean(svm_metrics$Precision, svm_metrics$Support),
+  Recall = weighted.mean(svm_metrics$Recall, svm_metrics$Support),
+  F1_score = svm_weighted_f1,
+  Support = sum(svm_metrics$Support)
+)
+
+# Combine class-specific and overall metrics
+svm_report <- bind_rows(svm_metrics, accuracy_row, macro_row, weighted_row)
+
+# Display the classification report
+options(knitr.kable.NA = "")
+
+svm_report %>%
+  kable(digits = 3,
+    col.names = c("Stance", "Precision", "Recall", "F1-score", "Support"),
+    align = c("l", "c", "c", "c", "c"),
+    caption = "Classification Performance of Linear SVM",
+    booktabs = TRUE
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center") %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(4:6, background = "#F2F4F6")
+
+### Confusion Matrix Visualization
+# Convert the confusion matrix into a data frame
+svm_cm_df <- as.data.frame(svm_cm$table)
+
+# Visualize classification results
+ggplot(svm_cm_df, aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 1.2) +
+  geom_text(
+    aes(label = Freq, color = Freq > max(Freq) * 0.5),
+    size = 6, fontface = "bold") +
+  scale_color_manual(
+    values = c("FALSE" = "black", "TRUE" = "white"), guide = "none") +
+  scale_fill_gradient(low = "#EDF4FA", high = "#123B5D") +
+  coord_equal() +
+  labs(
+    title = "Confusion Matrix",
+    subtitle = "Linear Support Vector Machine",
+    x = "Actual Stance",
+    y = "Predicted Stance",
+    fill = "Count"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(color = "grey45", hjust = 0.5),
+    plot.title.position = "panel"
+  )
+```
+
+```{r}
+### Elastic Net Multinomial Logistic Regression
+
+### Hyperparameter Tuning
+# Define candidate hyperparameters
+alpha_values <- c(0, 0.25, 0.5, 0.75, 1)
+lambda_values <- 10^seq(0, -4, length.out = 30)
+
+# Define the macro F1-score function
+macro_f1 <- function(pred, actual) {
+
+  cm <- confusionMatrix(
+    data = factor(pred, levels = levels(actual)),
+    reference = actual,
+    mode = "everything"
+  )
+
+  f1 <- cm$byClass[, "F1"]
+  f1[is.na(f1)] <- 0
+
+  mean(f1)
+}
+
+# Construct the hyperparameter grid
+enet_cv_results <- expand.grid(Alpha = alpha_values, Lambda = lambda_values)
+enet_cv_results$Macro_F1 <- 0
+
+# Perform five-fold cross-validation
+for (val_index in cv_folds) {
+
+  # Construct fold-specific feature matrices
+  fold_train <- dfm(train_tokens[-val_index])
+  fold_valid <- dfm(train_tokens[val_index])
+
+  # Select features using only the training fold
+  fold_train <- dfm_trim(fold_train, min_docfreq = 3, docfreq_type = "count")
+  fold_valid <- dfm_match(fold_valid, features = featnames(fold_train))
+
+  # Convert feature matrices
+  x_train <- as.matrix(fold_train)
+  x_valid <- as.matrix(fold_valid)
+
+  y_train <- train_data$stance[-val_index]
+  y_valid <- train_data$stance[val_index]
+
+  for (a in alpha_values) {
+
+    # Fit the regularization path
+    fold_model <- glmnet(x = x_train, y = y_train,
+      family = "multinomial", alpha = a, lambda = lambda_values, standardize = FALSE)
+
+    # Predict validation labels for all lambda values
+    fold_pred <- predict(fold_model, newx = x_valid, s = lambda_values, type = "class")
+
+    # Calculate macro F1 for each lambda
+    fold_scores <- sapply(
+      seq_along(lambda_values),
+      function(j) {
+        macro_f1(fold_pred[, j], y_valid)
+      }
+    )
+
+    # Accumulate cross-validation scores
+    idx <- which(enet_cv_results$Alpha == a)
+
+    enet_cv_results$Macro_F1[idx] <- enet_cv_results$Macro_F1[idx] + fold_scores
+  }
+}
+
+# Calculate mean cross-validation performance
+enet_cv_results$Macro_F1 <- enet_cv_results$Macro_F1 / length(cv_folds)
+
+# Select the optimal hyperparameter combination
+best_enet <- enet_cv_results[which.max(enet_cv_results$Macro_F1), ]
+
+best_alpha <- best_enet$Alpha
+best_lambda <- best_enet$Lambda
+
+best_enet
+
+### Hyperparameter Tuning Visualization
+ggplot(enet_cv_results, aes(x = Lambda, y = Macro_F1, color = factor(Alpha))) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.8) +
+  geom_point(data = best_enet, aes(x = Lambda, y = Macro_F1),
+    inherit.aes = FALSE, color = "#C75D5D", size = 4) +
+  scale_x_log10() +
+  scale_color_brewer(palette = "Dark2") +
+  labs(
+    title = "Hyperparameter Tuning for Elastic Net",
+    subtitle = "Stratified five-fold cross-validation",
+    x = expression(lambda),
+    y = "Mean Macro F1-score",
+    color = expression(alpha)
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust=0.5),
+    plot.subtitle = element_text(color = "grey45", hjust=0.5),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "panel",
+    legend.position = "right"
+  )
+
+### Final Model Training
+# Train the final Elastic Net model
+enet_model <- glmnet(
+  x = as.matrix(dfm_train),
+  y = train_data$stance,
+  family = "multinomial",
+  alpha = best_alpha,
+  lambda = lambda_values,
+  standardize = FALSE
+)
+
+# Display the selected hyperparameters
+best_alpha
+best_lambda
+
+enet_model
+
+### Model Prediction
+# Predict stance labels for the test set
+enet_pred <- predict(enet_model, newx = as.matrix(dfm_test), s = best_lambda, type = "class")
+enet_pred <- factor(as.vector(enet_pred), levels = levels(train_data$stance))
+
+# Compare actual and predicted labels
+enet_results <- data.frame( Actual = test_data$stance, Predicted = enet_pred)
+head(enet_results, 10)
+
+### Model Evaluation
+# Construct the confusion matrix
+enet_cm <- confusionMatrix(data = enet_pred, 
+                           reference = test_data$stance, mode = "everything")
+
+# Extract class-specific performance metrics
+enet_metrics <- data.frame(
+  Stance = tools::toTitleCase(levels(test_data$stance)),
+  Precision = enet_cm$byClass[, "Precision"],
+  Recall = enet_cm$byClass[, "Recall"],
+  F1_score = enet_cm$byClass[, "F1"],
+  Support = as.numeric(colSums(enet_cm$table)),
+  row.names = NULL
+)
+
+# Replace undefined metrics with zero
+enet_metrics[is.na(enet_metrics)] <- 0
+
+# Calculate overall performance metrics
+enet_accuracy <- as.numeric(enet_cm$overall["Accuracy"])
+enet_macro_precision <- mean(enet_metrics$Precision)
+enet_macro_recall <- mean(enet_metrics$Recall)
+enet_macro_f1 <- mean(enet_metrics$F1_score)
+
+enet_weighted_f1 <- weighted.mean( enet_metrics$F1_score, enet_metrics$Support)
+
+### Classification Report
+# Overall accuracy
+accuracy_row <- data.frame(
+  Stance = "Accuracy",
+  Precision = NA_real_,
+  Recall = NA_real_,
+  F1_score = enet_accuracy,
+  Support = sum(enet_metrics$Support)
+)
+
+# Macro-averaged metrics
+macro_row <- data.frame(
+  Stance = "Macro avg",
+  Precision = enet_macro_precision,
+  Recall = enet_macro_recall,
+  F1_score = enet_macro_f1,
+  Support = sum(enet_metrics$Support)
+)
+
+# Weighted-average metrics
+weighted_row <- data.frame(
+  Stance = "Weighted avg",
+  Precision = weighted.mean(enet_metrics$Precision, enet_metrics$Support),
+  Recall = weighted.mean(enet_metrics$Recall, enet_metrics$Support),
+  F1_score = enet_weighted_f1,
+  Support = sum(enet_metrics$Support)
+)
+
+# Combine class-specific and overall metrics
+enet_report <- bind_rows(enet_metrics, accuracy_row, macro_row, weighted_row)
+
+# Display the classification report
+options(knitr.kable.NA = "")
+
+enet_report %>%
+  kable(digits = 3, col.names = c("Stance", "Precision", "Recall", "F1-score", "Support"),
+    align = c("l", "c", "c", "c", "c"),
+    caption = "Classification Performance of Elastic Net",
+    booktabs = TRUE
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center") %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(4:6, background = "#F2F4F6")
+
+### Confusion Matrix Visualization
+# Convert the confusion matrix into a data frame
+enet_cm_df <- as.data.frame(enet_cm$table)
+
+# Visualize classification results
+ggplot(enet_cm_df,aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 1.2) +
+  geom_text(
+    aes(label = Freq, color = Freq > max(Freq) * 0.5),
+    size = 6,fontface = "bold") +
+  scale_color_manual(values = c("FALSE" = "black", "TRUE" = "white"), guide = "none") +
+  scale_fill_gradient(low = "#EDF4FA", high = "#123B5D") +
+  coord_equal() +
+  labs(
+    title = "Confusion Matrix",
+    subtitle = "Elastic Net Multinomial Logistic Regression",
+    x = "Actual Stance",
+    y = "Predicted Stance",
+    fill = "Count"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(color = "grey45", hjust = 0.5),
+    plot.title.position = "panel"
+  )
+```
+
+```{r}
+### Lexicon-based Sentiment Analysis
+
+### Sentiment Scoring
+# Define a function to calculate document-level sentiment scores
+get_sentiment_score <- function(data) {
+
+  raw_text <- paste(data$title, data$text, sep = ". ")
+
+  scores <- sentiment_by(get_sentences(raw_text))
+
+  scores$ave_sentiment[match(seq_len(nrow(data)), scores$element_id)]
+}
+
+# Calculate sentiment scores for all relevant posts
+sentiment_data <- posts_ml %>%
+  mutate(Sentiment_Score = get_sentiment_score(posts_ml))
+
+summary(sentiment_data$Sentiment_Score)
+head(sentiment_data[, c("stance", "Sentiment_Score")], 10)
+
+### Sentiment Distribution
+sentiment_summary <- sentiment_data %>%
+  group_by(stance) %>%
+  summarise(
+    N = n(),
+    Mean = mean(Sentiment_Score, na.rm = TRUE),
+    SD = sd(Sentiment_Score, na.rm = TRUE),
+    Median = median(Sentiment_Score, na.rm = TRUE),
+    .groups = "drop"
+  )
+sentiment_summary
+
+ggplot(sentiment_data,aes(x = stance, y = Sentiment_Score, fill = stance)) +
+  geom_violin(trim = FALSE, alpha = 0.35, color = NA) +
+  geom_boxplot(width = 0.15, alpha = 0.8, outlier.shape = NA) +
+  geom_jitter(width = 0.08, size = 1.5, alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey45") +
+  scale_fill_manual(
+    values = c(
+      "favor" = "#478F6B",
+      "oppose" = "#C75D5D",
+      "neutral" = "#5888B0"
+    )
+  ) +
+  scale_x_discrete(labels = c("Favor", "Oppose", "Neutral")) +
+  labs(
+    title = "Sentiment Distribution by Stance",
+    subtitle = "Lexicon-based sentiment analysis",
+    x = "Human-annotated Stance",
+    y = "Sentiment Score"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "none",
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 16, hjust=0.5),
+    plot.subtitle = element_text(color = "grey45", hjust=0.5),
+    plot.title.position = "panel"
+  )
+
+### Sentiment-based Classification
+# Calculate sentiment scores for the test set
+sentiment_test <- test_data %>%
+  mutate(
+    Sentiment_Score = get_sentiment_score(test_data),
+
+    Predicted = case_when(
+      Sentiment_Score > 0.05 ~ "favor",
+      Sentiment_Score < -0.05 ~ "oppose",
+      !is.na(Sentiment_Score) ~ "neutral",
+      TRUE ~ NA_character_
+    ),
+
+    Predicted = factor(Predicted, levels = levels(test_data$stance))
+  )
+
+# Extract predicted labels
+sentiment_pred <- sentiment_test$Predicted
+
+# Check missing predictions
+stopifnot(!anyNA(sentiment_pred))
+
+# Compare actual and predicted labels
+sentiment_results <- data.frame(
+  Actual = test_data$stance,
+  Predicted = sentiment_pred,
+  Sentiment_Score = sentiment_test$Sentiment_Score
+)
+
+head(sentiment_results, 10)
+
+### Classification Report
+# Construct the confusion matrix
+sentiment_cm <- confusionMatrix(
+  data = sentiment_pred,
+  reference = test_data$stance,
+  mode = "everything"
+)
+
+# Extract class-specific metrics
+sentiment_metrics <- data.frame(
+  Stance = tools::toTitleCase(levels(test_data$stance)),
+  Precision = sentiment_cm$byClass[, "Precision"],
+  Recall = sentiment_cm$byClass[, "Recall"],
+  F1_score = sentiment_cm$byClass[, "F1"],
+  Support = as.numeric(colSums(sentiment_cm$table)),
+  row.names = NULL
+)
+
+sentiment_metrics[is.na(sentiment_metrics)] <- 0
+
+# Calculate overall performance metrics
+sentiment_accuracy <- as.numeric(sentiment_cm$overall["Accuracy"])
+
+sentiment_macro_precision <- mean(sentiment_metrics$Precision)
+sentiment_macro_recall <- mean(sentiment_metrics$Recall)
+sentiment_macro_f1 <- mean(sentiment_metrics$F1_score)
+
+sentiment_weighted_f1 <- weighted.mean(sentiment_metrics$F1_score, sentiment_metrics$Support)
+
+# Overall accuracy
+accuracy_row <- data.frame(
+  Stance = "Accuracy",
+  Precision = NA_real_,
+  Recall = NA_real_,
+  F1_score = sentiment_accuracy,
+  Support = sum(sentiment_metrics$Support)
+)
+
+# Macro average
+macro_row <- data.frame(
+  Stance = "Macro avg",
+  Precision = sentiment_macro_precision,
+  Recall = sentiment_macro_recall,
+  F1_score = sentiment_macro_f1,
+  Support = sum(sentiment_metrics$Support)
+)
+
+# Weighted average
+weighted_row <- data.frame(
+  Stance = "Weighted avg",
+  Precision = weighted.mean(sentiment_metrics$Precision, sentiment_metrics$Support),
+  Recall = weighted.mean(sentiment_metrics$Recall, sentiment_metrics$Support),
+  F1_score = sentiment_weighted_f1,
+  Support = sum(sentiment_metrics$Support)
+)
+
+# Combine all results
+sentiment_report <- bind_rows(sentiment_metrics, accuracy_row, macro_row, weighted_row)
+
+# Display the classification report
+options(knitr.kable.NA = "")
+
+sentiment_report %>%
+  kable(digits = 3,
+    col.names = c("Stance", "Precision", "Recall", "F1-score", "Support"),
+    align = c("l", "c", "c", "c", "c"),
+    caption = "Classification Performance of Lexicon-based Sentiment Analysis",
+    booktabs = TRUE
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center") %>%
+  row_spec(0, bold = TRUE) %>%
+  row_spec(4:6, background = "#F2F4F6")
+
+### Confusion Matrix
+sentiment_cm_df <- as.data.frame(sentiment_cm$table)
+
+ggplot(sentiment_cm_df,aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 1.2) +
+  geom_text(aes(label = Freq, color = Freq > max(Freq) * 0.5),
+    size = 6, fontface = "bold") +
+  scale_color_manual(
+    values = c("FALSE" = "black", "TRUE" = "white"), guide = "none") +
+  scale_fill_gradient(low = "#EDF4FA", high = "#123B5D") +
+  coord_equal() +
+  labs(
+    title = "Confusion Matrix",
+    subtitle = "Lexicon-based Sentiment Analysis",
+    x = "Actual Stance",
+    y = "Predicted Stance",
+    fill = "Count"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(color = "grey45", hjust = 0.5),
+    plot.title.position = "panel"
+  )
+```
+
+```{r}
+### Overall Classification Performance
+
+# Create a data frame for overall performance
+overall_performance <- data.frame(
+  Model = c(
+    "Multinomial Naive Bayes",
+    "Linear SVM",
+    "Elastic Net",
+    "Lexicon-based Sentiment"
+  ),
+  Accuracy = c(0.467, 0.400, 0.533, 0.300),
+  Macro_F1 = c(0.438, 0.417, 0.535, 0.194),
+  Weighted_F1 = c(0.447, 0.403, 0.534, 0.218)
+)
+
+# Convert to long format
+overall_long <- overall_performance %>%
+  pivot_longer(cols = -Model, names_to = "Metric", values_to = "Score") %>%
+  mutate(
+    Model = factor(Model, levels = rev(overall_performance$Model)),
+    Metric = factor(
+      Metric,
+      levels = c("Accuracy", "Macro_F1", "Weighted_F1"),
+      labels = c("Accuracy", "Macro F1", "Weighted F1")
+    )
+  )
+
+# Plot
+p_overall <- ggplot(overall_long,
+  aes(x = Model, y = Score, fill = Metric)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(
+    aes(label = sprintf("%.3f", Score)),
+    position = position_dodge(width = 0.8), hjust = -0.15, size = 3.8) +
+  scale_fill_manual(
+    values = c(
+      "Accuracy" = "#234B70",
+      "Macro F1" = "#6796B8",
+      "Weighted F1" = "#ADC7D9"
+    )
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2), 
+                     expand = expansion(mult = c(0, 0))) +
+  coord_flip() +
+  labs(
+    title = "Overall Classification Performance",
+    x = NULL,
+    y = "Score",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    legend.position = "top",
+    axis.text.y = element_text(
+      color = "black",
+      size = 11
+    ),
+    axis.text.x = element_text(color = "black"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+p_overall
+```
+
+```{r}
+### Class-Specific F1-scores across Classification Methods
+
+# Create a data frame for class-specific F1-scores
+class_performance <- data.frame(
+  Stance = c("Favor", "Oppose", "Neutral"),
+  Naive_Bayes = c(0.552, 0.364, 0.400),
+  Linear_SVM = c(0.417, 0.500, 0.333),
+  Elastic_Net = c(0.522, 0.545, 0.538),
+  Sentiment = c(0.457, 0.000, 0.125)
+)
+
+# Convert to long format
+class_long <- class_performance %>%
+  pivot_longer(cols = -Stance, names_to = "Model", values_to = "F1") %>%
+  mutate(
+    Stance = factor(Stance, levels = c("Favor", "Oppose", "Neutral")),
+    Model = factor(Model,
+      levels = c("Naive_Bayes", "Linear_SVM", "Elastic_Net", "Sentiment"),
+      labels = c("Naive Bayes", "Linear SVM", "Elastic Net", "Sentiment")
+    )
+  )
+
+# Plot
+p_class <- ggplot(class_long, aes(x = Stance, y = F1, fill = Model)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(
+    aes(label = sprintf("%.3f", F1)),
+    position = position_dodge(width = 0.8), vjust = -0.5, size = 3.5) +
+  scale_fill_manual(
+    values = c(
+      "Naive Bayes" = "#315A7D",
+      "Linear SVM" = "#7299B5",
+      "Elastic Net" = "#478F6B",
+      "Sentiment" = "#B5B5B5"
+    )
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.2),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(
+    title = "Class-Specific F1-scores across Classification Methods",
+    x = "Stance",
+    y = "F1-score",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+    legend.position = "top",
+    axis.text = element_text(color = "black"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+p_class
+```
